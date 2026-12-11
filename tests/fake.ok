@@ -1,0 +1,132 @@
+module fake;
+
+// A fake of the Bot API for the token `test-token`, shared by the suites and
+// tools/fake_server.ok: it answers from fixtures and records the calls.
+
+import "http/handler" take Handling, HandlingResult, ResponseHandling;
+import "http/request_context" take HttpRequestContext;
+import "http/message" take Request, Response;
+import "http/status" take Status, StatusCode;
+import "http/body" take BytesBody;
+import "json" take ParsedJson;
+import "encoding/utf" take Utf8Encoded;
+import "async/atomic" take Atomic;
+
+// The fake Bot API: answers by method, records what it was asked.
+object FakeTelegram does Handling {
+    has calls is Atomic<@string>;
+    has polls is Atomic<int>;
+
+    // A fake with no calls yet.
+    FakeTelegram() {
+        let empty is @string = [];
+        calls = Atomic(empty);
+        polls = Atomic(0);
+    }
+
+    // The calls so far: "method body".
+    calls() is @string {
+        calls.value();
+    }
+
+    // Answers like the Bot API for the token test-token.
+    async handling(request is Request, context is HttpRequestContext) is HandlingResult {
+        let path = request::Head::target.path();
+        let body = await request.text(1048576);
+        let method = path.split("/")[path.split("/").size() - 1];
+        calls.replace(calls.value() + [method + " " + body]);
+        if path.starts_with("/file/bottest-token/") {
+            return ResponseHandling(
+                Response(status: Status.ok, content: BytesBody(bytes: Utf8Encoded("FILE").bytes()))
+            );
+        }
+        if !(path.starts_with("/bottest-token/")) {
+            return self.json(
+                401,
+                "{\"ok\":false,\"error_code\":401,\"description\":\"Unauthorized\"}"
+            );
+        }
+        if method == "getMe" {
+            return self.json(
+                200,
+                "{\"ok\":true,\"result\":{\"id\":1,\"is_bot\":true,\"first_name\":\"Fake\",\"username\":\"fake_bot\"}}"
+            );
+        }
+        if method == "sendMessage" {
+            let parsed = ParsedJson(body).root();
+            let chat = parsed.maybe("chat_id").int() else 0;
+            if chat == 13 {
+                return self.json(
+                    429,
+                    "{\"ok\":false,\"error_code\":429,\"description\":\"Too Many Requests: retry after 3\",\"parameters\":{\"retry_after\":3}}"
+                );
+            }
+            if chat == 404 {
+                return self.json(
+                    400,
+                    "{\"ok\":false,\"error_code\":400,\"description\":\"Bad Request: chat not found\"}"
+                );
+            }
+            return self.json(
+                200,
+                "{\"ok\":true,\"result\":{\"message_id\":10,\"chat\":{\"id\":42},\"text\":" +
+                    parsed.get("text").string() + "}}"
+            );
+        }
+        if method == "getUpdates" {
+            polls.replace(polls.value() + 1);
+            // The second answer repeats update 2, as Telegram may after a lost acknowledgement.
+            let updates = if polls.value() == 1 {
+                "[" + self.update(1, "hello") + "," + self.update(2, "/start") + "]";
+            }
+            else if polls.value() == 2 {
+                "[" + self.update(2, "/start") + "," + self.update(3, "again") + "]";
+            }
+            else {
+                "[]";
+            };
+            return self.json(200, "{\"ok\":true,\"result\":" + updates + "}");
+        }
+        if method == "sendDocument" {
+            let multipart = request::Head::headers.text("Content-Type").starts_with(
+                "multipart/form-data; boundary="
+            );
+            let named = body.contains("filename=\"report.txt\"")
+                && body.contains("\r\n\r\nREPORT\r\n");
+            if !(multipart && named) {
+                return self.json(
+                    400,
+                    "{\"ok\":false,\"error_code\":400,\"description\":\"bad form\"}"
+                );
+            }
+            return self.json(
+                200,
+                "{\"ok\":true,\"result\":{\"message_id\":11,\"chat\":{\"id\":42}}}"
+            );
+        }
+        if method == "getFile" {
+            return self.json(
+                200,
+                "{\"ok\":true,\"result\":{\"file_id\":\"F\",\"file_size\":4,\"file_path\":\"documents/f.txt\"}}"
+            );
+        }
+        if method == "answerCallbackQuery" {
+            return self.json(200, "{\"ok\":true,\"result\":true}");
+        }
+        self.json(404, "{\"ok\":false,\"error_code\":404,\"description\":\"Not Found\"}");
+    }
+
+    hidden json(status is int, text is string) is HandlingResult {
+        ResponseHandling(
+            Response(
+                status: StatusCode(status).status(),
+                content: BytesBody(bytes: Utf8Encoded(text).bytes(), media_type: "application/json")
+            )
+        );
+    }
+
+    hidden update(id is int, text is string) is string {
+        "{\"update_id\":" + id.string() + ",\"message\":{\"message_id\":" + id.string() +
+            ",\"chat\":{\"id\":42},\"text\":\"" + text + "\",\"from\":{\"id\":9,\"is_bot\":false,\"first_name\":\"Ada\"}}}";
+    }
+}

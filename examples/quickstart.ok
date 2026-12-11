@@ -1,0 +1,84 @@
+module quickstart;
+
+// An echo bot by long polling: /start answers with a button, a press of the
+// button is acknowledged, any other text comes back. TELEGRAM_BOT_TOKEN is the
+// bot's token; TELEGRAM_API_BASE points it at another Bot API server (the
+// tests' fake); TELEGRAM_POLLS stops it after that many polls (0: never).
+
+import "pkg/telegram/src/telegram" take TelegramBot, TelegramFailure, TelegramUpdate, UpdatePolling,
+    UpdateKind, InlineRow, InlineButton;
+import "http/client" take HttpClient;
+import "http/endpoint" take AllEndpoints;
+import "os/environment" take Environment;
+import "time/clock" take SystemClock;
+import "time/duration" take Duration;
+import "async/atomic" take Atomic;
+import "io/stdout" take Stdout;
+
+// What the bot does with one update.
+object EchoBot {
+    has bot is TelegramBot;
+
+    // Answers through bot.
+    EchoBot(bot is TelegramBot) {
+        self.bot = bot;
+    }
+
+    // Handles update.
+    async handle(update is TelegramUpdate) is void {
+        if update.kind() == UpdateKind.callback {
+            let callback = update.callback();
+            await bot.answer(callback: callback, text: "Thanks!");
+            await bot.send(chat: callback.chat(), text: "You pressed " + callback.data());
+            return;
+        }
+        if update.kind() != UpdateKind.message {
+            return;
+        }
+        let message = update.message();
+        if message.command() && message.command_name() == "start" {
+            await bot.send(
+                chat: message.chat(),
+                text: "Hello! Press the button or send me text.",
+                keyboard: [InlineRow([InlineButton(text: "Press me", data: "pressed")])]
+            );
+        }
+        else if message.text() != "" {
+            await bot.send(chat: message.chat(), text: message.text(), reply_to: message.id());
+        }
+    }
+}
+
+async main() is int {
+    let environment = Environment();
+    let base = environment.maybe("TELEGRAM_API_BASE").text() else "https://api.telegram.org";
+    let bot = TelegramBot(
+        token: environment.text("TELEGRAM_BOT_TOKEN"),
+        base: base,
+        client: HttpClient(endpoints: AllEndpoints())
+    );
+    let polls = environment.maybe("TELEGRAM_POLLS").int() else 0;
+    let polling = UpdatePolling(bot: bot, timeout: if polls > 0: 0 else: 30);
+    let echo = EchoBot(bot);
+    let clock = SystemClock();
+    let out = Stdout();
+    let round = Atomic(0);
+    loop {
+        last if polls > 0 && round.value() >= polls;
+        round.replace(round.value() + 1);
+        let updates = try {
+            await polling.next();
+        }
+        catch TelegramFailure.rate_limited(seconds) {
+            out.writeln("rate limited: waiting ", seconds.string(), " s");
+            await clock.wait(Duration(seconds: seconds.rat()));
+            let waited is @TelegramUpdate = [];
+            waited;
+        };
+        for updates -> update {
+            await echo.handle(update);
+            out.writeln("handled update ", update.id().string());
+        }
+    }
+    0;
+}

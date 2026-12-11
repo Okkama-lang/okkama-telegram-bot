@@ -1,0 +1,695 @@
+module telegram;
+
+// A typed client of the Telegram Bot API (https://core.telegram.org/bots/api),
+// in pure Okkama over std's HTTP client.
+//
+//     let bot = TelegramBot(token: Environment().text("TELEGRAM_BOT_TOKEN"));
+//     let polling = UpdatePolling(bot: bot);
+//     loop {
+//         let updates = await polling.next();
+//         for updates -> update {
+//             if update.kind() == UpdateKind.message {
+//                 await bot.send(chat: update.message().chat(), text: "you said: " + update.message().text());
+//             }
+//         }
+//     }
+//
+// Every method is one HTTPS POST of a JSON body to /bot<token>/<method>; the
+// token never appears in an error or a log line this package writes. A failed
+// call is TelegramFailure: `api` with Telegram's error code and description,
+// `rate_limited` with the seconds Telegram asks to wait (HTTP 429,
+// parameters.retry_after), `unauthorized` for a revoked or wrong token, and
+// `malformed` when an answer is not what the Bot API documents.
+//
+// Updates arrive by long polling (UpdatePolling keeps the offset and drops
+// updates it has seen) or by webhook (TelegramWebhook checks the
+// X-Telegram-Bot-Api-Secret-Token header in constant time and reads the body).
+
+import "json" take Json, JsonField, JsonKind, ParsedJson;
+import "http/client" take HttpClient;
+import "http/exchange" take Exchanging, ClientResponse;
+import "http/message" take Request;
+import "http/method" take Method;
+import "http/body" take JsonBody, BytesBody;
+import "http/status" take Status, StatusCode;
+import "encoding/utf" take Utf8Encoded, Utf8Decoded;
+import "crypto/constant_time" take ConstantTimeEqual;
+import "crypto/nonce" take SystemEntropy;
+import "encoding/hex" take HexEncoded;
+import "async/atomic" take Atomic;
+
+// Why a Bot API call failed.
+enum TelegramFailure is Error = (
+    // Telegram answered ok: false with this error code and description.
+    api(code is int, description is string),
+    // Too many requests: wait this many seconds before calling again.
+    rate_limited(retry_after is int),
+    // The token is wrong or was revoked (HTTP 401).
+    unauthorized,
+    // A webhook request without the expected secret token.
+    forbidden,
+    // An answer or an update that is not what the Bot API documents.
+    malformed(reason is string)
+);
+
+// A bot: its token and where the Bot API is.
+object TelegramBot {
+    has token, base is string;
+    has client is Exchanging;
+
+    // The bot with token; base is https://api.telegram.org unless a test or a
+    // local Bot API server says otherwise.
+    TelegramBot(
+        token is string,
+        base is string = "https://api.telegram.org",
+        client is Exchanging = HttpClient()
+    ) {
+        confirm token != "" && !token.contains("/")
+            else throw TelegramFailure.malformed("a bot token is not empty and has no /");
+        self.token = token;
+        self.base = base;
+        self.client = client;
+    }
+
+    // The bot's own user (getMe).
+    async me() is TelegramUser {
+        TelegramUser(await self.call("getMe", Json(fields: [])));
+    }
+
+    // Sends text to chat (sendMessage), with an inline keyboard when given;
+    // the message Telegram made.
+    async send(
+        chat is TelegramChat,
+        text is string,
+        keyboard is @InlineRow = [],
+        parse_mode is string = "",
+        reply_to is int = 0
+    ) is TelegramMessage {
+        let base_fields is @JsonField = [chat.field(), JsonField("text", text)];
+        let markup is @JsonField = if keyboard.size() == 0 {
+            [];
+        }
+        else {
+            [JsonField("reply_markup", InlineKeyboard(keyboard).json())];
+        };
+        let mode is @JsonField = if parse_mode == "": [] else: [
+            JsonField("parse_mode", parse_mode)
+        ];
+        let reply is @JsonField = if reply_to == 0 {
+            [];
+        }
+        else {
+            [JsonField("reply_parameters", Json(JsonField("message_id", reply_to)))];
+        };
+        TelegramMessage(
+            await self.call("sendMessage", Json(fields: base_fields + markup + mode + reply))
+        );
+    }
+
+    // Answers a callback query, so the client stops its progress indicator.
+    async answer(callback is TelegramCallback, text is string = "") is void {
+        let fields is @JsonField = [JsonField("callback_query_id", callback.id())];
+        let shown is @JsonField = if text == "": [] else: [JsonField("text", text)];
+        await self.call("answerCallbackQuery", Json(fields: fields + shown));
+    }
+
+    // Sends bytes as a document called name (sendDocument, multipart).
+    async document(
+        chat is TelegramChat,
+        name is string,
+        bytes is @byte,
+        caption is string = ""
+    ) is TelegramMessage {
+        let form = TelegramMultipart(boundary: TelegramBoundary().text());
+        let fields is @TelegramPart = [
+            TelegramPart(name: "chat_id", filename: "", bytes: Utf8Encoded(chat.text()).bytes())
+        ] + (if caption == "": [] else: [
+            TelegramPart(name: "caption", filename: "", bytes: Utf8Encoded(caption).bytes())
+        ]) +
+            [TelegramPart(name: "document", filename: name, bytes: bytes)];
+        let request = Request(
+            url: self.url("sendDocument"),
+            method: Method.post,
+            content: BytesBody(bytes: form.bytes(fields), media_type: form.media_type())
+        );
+        let reply = await client.response(request);
+        TelegramMessage(TelegramAnswer(reply).result(await reply.text()));
+    }
+
+    // A file's path on Telegram's servers (getFile), for download().
+    async file(file_id is string) is TelegramFile {
+        TelegramFile(await self.call("getFile", Json(JsonField("file_id", file_id))));
+    }
+
+    // The bytes of a file got from file().
+    async download(file is TelegramFile) is @byte {
+        let reply = await client.response(
+            Request(url: base + "/file/bot" + token + "/" + file.path())
+        );
+        confirm reply::Head::status == Status.ok
+            else throw TelegramFailure.api(
+                StatusCode(reply::Head::status).number(),
+                "file download failed"
+            );
+        await reply.bytes();
+    }
+
+    // Updates after offset (getUpdates), waiting up to timeout seconds for one.
+    async updates(offset is int, timeout is int = 30, limit is int = 100) is @TelegramUpdate {
+        let answer = await self.call(
+            "getUpdates",
+            Json(
+                JsonField("offset", offset),
+                JsonField("timeout", timeout),
+                JsonField("limit", limit)
+            )
+        );
+        confirm answer.kind() == JsonKind.array_value
+            else throw TelegramFailure.malformed("getUpdates is not a list");
+        answer.items().map() -> item {
+            TelegramUpdate(item);
+        };
+    }
+
+    // Points Telegram's updates at url with secret (setWebhook).
+    async webhook(url is string, secret is string) is void {
+        await self.call(
+            "setWebhook",
+            Json(JsonField("url", url), JsonField("secret_token", secret))
+        );
+    }
+
+    // Stops webhook delivery, so getUpdates works again (deleteWebhook).
+    async no_webhook() is void {
+        await self.call("deleteWebhook", Json(fields: []));
+    }
+
+    // Calls method with parameters; its result.
+    async call(method is string, parameters is Json) is Json {
+        let request = Request(
+            url: self.url(method),
+            method: Method.post,
+            content: JsonBody(parameters)
+        );
+        let reply = await client.response(request);
+        TelegramAnswer(reply).result(await reply.text());
+    }
+
+    hidden url(method is string) is string {
+        base + "/bot" + token + "/" + method;
+    }
+}
+
+// What the Bot API answered: its result, or the failure it reports.
+hidden object TelegramAnswer {
+    has reply is ClientResponse;
+
+    TelegramAnswer(reply is ClientResponse) {
+        self.reply = reply;
+    }
+
+    result(text is string) is Json {
+        let status = StatusCode(reply::Head::status).number();
+        confirm status != 401 else throw TelegramFailure.unauthorized;
+        let parsed = try {
+            ParsedJson(text).root();
+        }
+        catch e is Error {
+            throw TelegramFailure.malformed("HTTP " + status.string() + " without a JSON answer");
+        };
+        confirm parsed.kind() == JsonKind.object_value && parsed.has("ok")
+            else throw TelegramFailure.malformed("an answer without ok");
+        if parsed.boolean("ok") {
+            confirm parsed.has("result") else throw TelegramFailure.malformed("ok without result");
+            return parsed.get("result");
+        }
+        let code = parsed.maybe("error_code").int() else status;
+        if code == 429 && parsed.has("parameters") && parsed.get("parameters").has("retry_after") {
+            throw TelegramFailure.rate_limited(parsed.get("parameters").int("retry_after"));
+        }
+        throw TelegramFailure.api(code, parsed.maybe("description").text() else "");
+    }
+}
+
+// Where a message goes: a chat id, or a public channel's @username.
+object TelegramChat {
+    has id is int;
+    has username is string;
+
+    // The chat with this id.
+    TelegramChat(id is int) {
+        self.id = id;
+        username = "";
+    }
+
+    // The public chat @username.
+    TelegramChat(username is string) {
+        confirm username.starts_with("@")
+            else throw TelegramFailure.malformed("a chat username starts with @");
+        id = 0;
+        self.username = username;
+    }
+
+    // The chat_id field of a request.
+    field() is JsonField {
+        if username == "": JsonField("chat_id", id) else: JsonField("chat_id", username);
+    }
+
+    // The chat_id as text.
+    text() is string {
+        if username == "": id.string() else: username;
+    }
+
+    // The chat's id; 0 for a chat named by username.
+    id() is int {
+        id;
+    }
+}
+
+// A Telegram user or bot.
+object TelegramUser {
+    has json is Json;
+
+    // The user object as the Bot API sends it.
+    TelegramUser(json is Json) {
+        confirm json.kind() == JsonKind.object_value && json.has("id")
+            else throw TelegramFailure.malformed("a user without id");
+        self.json = json;
+    }
+
+    // The user's id.
+    id() is int {
+        json.int("id");
+    }
+
+    // The first name.
+    name() is string {
+        json.maybe("first_name").text() else "";
+    }
+
+    // The @username without @, or "".
+    username() is string {
+        json.maybe("username").text() else "";
+    }
+
+    // Whether it is a bot.
+    bot() is bool {
+        json.has("is_bot") && json.boolean("is_bot");
+    }
+}
+
+// A message.
+object TelegramMessage {
+    has json is Json;
+
+    // The message object as the Bot API sends it.
+    TelegramMessage(json is Json) {
+        confirm json.kind() == JsonKind.object_value && json.has("message_id") && json.has("chat")
+            else throw TelegramFailure.malformed("a message without message_id or chat");
+        self.json = json;
+    }
+
+    // The message's id in its chat.
+    id() is int {
+        json.int("message_id");
+    }
+
+    // Its chat.
+    chat() is TelegramChat {
+        TelegramChat(json.get("chat").int("id"));
+    }
+
+    // Its text, or "" for a message without one.
+    text() is string {
+        json.maybe("text").text() else "";
+    }
+
+    // Whether it is a bot command (/start, /help@bot …).
+    command() is bool {
+        self.text().starts_with("/");
+    }
+
+    // The command without / and @bot: "start" for "/start@my_bot now".
+    command_name() is string {
+        confirm self.command() else throw TelegramFailure.malformed("not a command");
+        let word = self.text().slice(1, self.text().length()).split(" ")[0];
+        word.split("@")[0];
+    }
+
+    // Who sent it.
+    sender() is TelegramUser {
+        TelegramUser(json.get("from"));
+    }
+}
+
+// A press of an inline keyboard button.
+object TelegramCallback {
+    has json is Json;
+
+    // The callback_query object.
+    TelegramCallback(json is Json) {
+        confirm json.kind() == JsonKind.object_value && json.has("id")
+            else throw TelegramFailure.malformed("a callback without id");
+        self.json = json;
+    }
+
+    // Its id, for answer().
+    id() is string {
+        json.text("id");
+    }
+
+    // The button's callback data.
+    data() is string {
+        json.maybe("data").text() else "";
+    }
+
+    // The chat of the message the button was on.
+    chat() is TelegramChat {
+        TelegramChat(json.get("message").get("chat").int("id"));
+    }
+
+    // Who pressed it.
+    sender() is TelegramUser {
+        TelegramUser(json.get("from"));
+    }
+}
+
+// A file on Telegram's servers.
+object TelegramFile {
+    has json is Json;
+
+    // The File object of getFile.
+    TelegramFile(json is Json) {
+        confirm json.kind() == JsonKind.object_value && json.has("file_path")
+            else throw TelegramFailure.malformed("a file without file_path");
+        self.json = json;
+    }
+
+    // The path for download().
+    path() is string {
+        json.text("file_path");
+    }
+
+    // Its size in bytes, or 0 when Telegram does not say.
+    size() is int {
+        json.maybe("file_size").int() else 0;
+    }
+}
+
+// What an update carries.
+enum UpdateKind = (
+    // A new message.
+    message,
+    // A press of an inline button.
+    callback,
+    // Any other kind this package does not read.
+    other
+);
+
+// One update.
+object TelegramUpdate {
+    has json is Json;
+
+    // The update object.
+    TelegramUpdate(json is Json) {
+        confirm json.kind() == JsonKind.object_value && json.has("update_id")
+            else throw TelegramFailure.malformed("an update without update_id");
+        self.json = json;
+    }
+
+    // Its id; ids grow, so the next offset is the last id + 1.
+    id() is int {
+        json.int("update_id");
+    }
+
+    // What it carries.
+    kind() is UpdateKind {
+        if json.has("message") {
+            UpdateKind.message;
+        }
+        else if json.has("callback_query") {
+            UpdateKind.callback;
+        }
+        else {
+            UpdateKind.other;
+        }
+    }
+
+    // The message of a message update.
+    message() is TelegramMessage {
+        confirm json.has("message") else throw TelegramFailure.malformed("not a message update");
+        TelegramMessage(json.get("message"));
+    }
+
+    // The callback of a callback update.
+    callback() is TelegramCallback {
+        confirm json.has("callback_query")
+            else throw TelegramFailure.malformed("not a callback update");
+        TelegramCallback(json.get("callback_query"));
+    }
+}
+
+// Long polling: each next() asks for the updates after the last one seen and
+// gives each update once, even when Telegram sends it again.
+object UpdatePolling {
+    has bot is TelegramBot;
+    has timeout is int;
+    has offset is Atomic<int>;
+    has seen is Atomic<@int>;
+
+    // Polls bot, waiting up to timeout seconds per request.
+    UpdatePolling(bot is TelegramBot, timeout is int = 30) {
+        self.bot = bot;
+        self.timeout = timeout;
+        offset = Atomic(0);
+        let none_seen is @int = [];
+        seen = Atomic(none_seen);
+    }
+
+    // The new updates, in order; [] when none came within the timeout.
+    async next() is @TelegramUpdate {
+        let batch = await bot.updates(offset: offset.value(), timeout: timeout);
+        let known = seen.value();
+        let fresh is @TelegramUpdate = batch.filter() -> update {
+            !known.contains(update.id());
+        };
+        for batch -> update {
+            if update.id() >= offset.value() {
+                offset.replace(update.id() + 1);
+            }
+        }
+        let ids is @int = fresh.map() -> update {
+            update.id();
+        };
+        let kept = known + ids;
+        seen.replace(if kept.size() > 1000: kept.slice(kept.size() - 1000, kept.size()) else: kept);
+        fresh;
+    }
+
+    // The offset the next request uses.
+    offset() is int {
+        offset.value();
+    }
+}
+
+// Webhook delivery: the request's secret token is checked, then its body read.
+object TelegramWebhook {
+    has secret is string;
+
+    // Accepts deliveries that carry secret (setWebhook's secret_token).
+    TelegramWebhook(secret is string) {
+        confirm secret.length() >= 16
+            else throw TelegramFailure.malformed("a webhook secret has at least 16 characters");
+        self.secret = secret;
+    }
+
+    // The update in body when header is the secret; TelegramFailure.forbidden
+    // otherwise, before the body is read.
+    update(header is string, body is string) is TelegramUpdate {
+        confirm ConstantTimeEqual(Utf8Encoded(header).bytes(), Utf8Encoded(secret).bytes())
+            .matches()
+            else throw TelegramFailure.forbidden;
+        let parsed = try {
+            ParsedJson(body).root();
+        }
+        catch e is Error {
+            throw TelegramFailure.malformed("a webhook body that is not JSON");
+        };
+        TelegramUpdate(parsed);
+    }
+}
+
+// One row of inline buttons.
+object InlineRow {
+    has buttons is @InlineButton;
+
+    // buttons in a row.
+    InlineRow(buttons is @InlineButton) {
+        confirm buttons.size() > 0 && buttons.size() <= 8
+            else throw TelegramFailure.malformed("a row has 1 to 8 buttons");
+        self.buttons = buttons;
+    }
+
+    // The row's JSON.
+    json() is Json {
+        Json(items: buttons.map() -> button {
+            button.json();
+        });
+    }
+}
+
+// An inline button: callback data (at most 64 bytes) or a URL.
+object InlineButton {
+    has text, data, url is string;
+
+    // A button that sends data back as a callback.
+    InlineButton(text is string, data is string) {
+        confirm Utf8Encoded(data).bytes().size() >= 1 && Utf8Encoded(data).bytes().size() <= 64
+            else throw TelegramFailure.malformed("callback data is 1 to 64 bytes");
+        self.text = text;
+        self.data = data;
+        url = "";
+    }
+
+    // A button that opens url.
+    InlineButton(text is string, url is string, link is bool) {
+        confirm link && url.starts_with("https://")
+            else throw TelegramFailure.malformed("a button link is https");
+        self.text = text;
+        data = "";
+        self.url = url;
+    }
+
+    // The button's JSON.
+    json() is Json {
+        if url == "" {
+            Json(JsonField("text", text), JsonField("callback_data", data));
+        }
+        else {
+            Json(JsonField("text", text), JsonField("url", url));
+        }
+    }
+}
+
+hidden object InlineKeyboard {
+    has rows is @InlineRow;
+
+    InlineKeyboard(rows is @InlineRow) {
+        self.rows = rows;
+    }
+
+    json() is Json {
+        Json(JsonField("inline_keyboard", Json(items: rows.map() -> row {
+            row.json();
+        })));
+    }
+}
+
+hidden object TelegramPart {
+    has name, filename is string;
+    has bytes is @byte;
+
+    TelegramPart(:name, :filename, :bytes);
+
+    name() is string {
+        name;
+    }
+
+    filename() is string {
+        filename;
+    }
+
+    bytes() is @byte {
+        bytes;
+    }
+}
+
+// multipart/form-data (RFC 7578) for sendDocument.
+hidden object TelegramMultipart {
+    has boundary is string;
+
+    TelegramMultipart(boundary is string) {
+        self.boundary = boundary;
+    }
+
+    media_type() is string {
+        "multipart/form-data; boundary=" + boundary;
+    }
+
+    bytes(parts is @TelegramPart) is @byte {
+        let empty is @byte = [];
+        let body = parts.reduce(empty) -> all, part {
+            let disposition = "Content-Disposition: form-data; name=\"" + part.name() + "\"" +
+                if part.filename() == "" {
+                "";
+            }
+            else {
+                "; filename=\"" + part.filename().replace("\"", "_").replace("\r", "_").replace(
+                    "\n",
+                    "_"
+                ) + "\"";
+            };
+            let kind = if part.filename() == "": "" else: "Content-Type: application/octet-stream\r\n";
+            all + Utf8Encoded("--" + boundary + "\r\n" + disposition + "\r\n" + kind + "\r\n")
+                .bytes() + part.bytes() + Utf8Encoded("\r\n").bytes();
+        };
+        body + Utf8Encoded("--" + boundary + "--\r\n").bytes();
+    }
+}
+
+hidden object TelegramBoundary {
+    TelegramBoundary();
+
+    text() is string {
+        "okkama-" + HexEncoded(SystemEntropy().bytes(16)).string();
+    }
+}
+
+test "a webhook update is read only with the right secret" {
+    let hook = TelegramWebhook("0123456789abcdef-secret");
+    let body = "{\"update_id\":7,\"message\":{\"message_id\":3,\"chat\":{\"id\":42},\"text\":\"/start@my_bot now\",\"from\":{\"id\":9,\"is_bot\":false,\"first_name\":\"Ada\"}}}";
+    let update = hook.update("0123456789abcdef-secret", body);
+    test.is(update.id(), 7);
+    test.ok(update.kind() == UpdateKind.message);
+    test.is(update.message().command_name(), "start");
+    test.is(update.message().chat().id(), 42);
+    test.is(update.message().sender().name(), "Ada");
+    test.throws(TelegramFailure) {
+        hook.update("0123456789abcdef-secreT", body);
+    };
+    test.throws(TelegramFailure) {
+        hook.update("0123456789abcdef-secret", "not json");
+    };
+}
+
+test "keyboards and multipart bodies are what the Bot API reads" {
+    let keyboard = InlineKeyboard(
+        [
+            InlineRow(
+                [
+                    InlineButton(text: "Yes", data: "y"),
+                    InlineButton(text: "Docs", url: "https://core.telegram.org", link: true)
+                ]
+            )
+        ]
+    );
+    test.is(
+        keyboard.json().string(),
+        "{\"inline_keyboard\":[[{\"text\":\"Yes\",\"callback_data\":\"y\"},{\"text\":\"Docs\",\"url\":\"https://core.telegram.org\"}]]}"
+    );
+    test.throws(TelegramFailure) {
+        InlineButton(
+            text: "x",
+            data: "0123456789012345678901234567890123456789012345678901234567890123456789"
+        );
+    };
+    let form = TelegramMultipart(boundary: "B");
+    let bytes = form.bytes([
+        TelegramPart(name: "chat_id", filename: "", bytes: Utf8Encoded("42").bytes()),
+        TelegramPart(name: "document", filename: "a\"b.txt", bytes: Utf8Encoded("hi").bytes())
+    ]);
+    test.is(
+        Utf8Decoded(bytes).string(),
+        "--B\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n42\r\n--B\r\nContent-Disposition: form-data; name=\"document\"; filename=\"a_b.txt\"\r\nContent-Type: application/octet-stream\r\n\r\nhi\r\n--B--\r\n"
+    );
+}

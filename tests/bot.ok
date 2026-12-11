@@ -1,0 +1,157 @@
+module bot_suite;
+
+// The client against a local fake of the Bot API (loopback HTTP server with
+// fixtures): calls, failures, long polling with repeated updates, documents
+// and downloads. No network beyond 127.0.0.1, no real token.
+
+import "pkg/telegram/src/telegram" take TelegramBot, TelegramChat, TelegramFailure, UpdatePolling,
+    UpdateKind, InlineRow, InlineButton;
+import "http/server" take HttpServer;
+import "http/server_policy" take ServerPolicy;
+import "fake" take FakeTelegram;
+import "http/client" take HttpClient;
+import "http/endpoint" take LoopbackEndpoints;
+import "net/tcp" take TcpListening;
+import "time/clock" take SystemClock;
+import "time/duration" take Duration;
+import "json" take ParsedJson;
+import "encoding/utf" take Utf8Encoded;
+
+// A fake server and a bot pointed at it.
+hidden object Fixture {
+    has api is FakeTelegram;
+    has server is HttpServer;
+
+    Fixture(api is FakeTelegram, server is HttpServer) {
+        self.api = api;
+        self.server = server;
+    }
+
+    bot(token is string) is TelegramBot {
+        TelegramBot(
+            token: token,
+            base: "http://127.0.0.1:" + server::Local::port.string(),
+            client: HttpClient(endpoints: LoopbackEndpoints())
+        );
+    }
+
+    api() is FakeTelegram {
+        api;
+    }
+
+    async close() is void {
+        await server.drain(limit: Duration(seconds: 5.rat()));
+    }
+}
+
+hidden object Fixtures {
+    Fixtures();
+
+    async started() is Fixture {
+        let api = FakeTelegram();
+        let server = HttpServer(
+            listener: await TcpListening(port: 0).listener(),
+            handling: api,
+            policy: ServerPolicy(),
+            clock: SystemClock()
+        ).started();
+        Fixture(api: api, server: server);
+    }
+}
+
+async test "calls are JSON posts and answers are typed" {
+    let fixture = await Fixtures().started();
+    let bot = fixture.bot("test-token");
+    let me = await bot.me();
+    test.is(me.username(), "fake_bot");
+    test.ok(me.bot());
+    let sent = await bot.send(
+        chat: TelegramChat(42),
+        text: "pick \"one\"",
+        keyboard: [InlineRow([InlineButton(text: "One", data: "1")])]
+    );
+    test.is(sent.id(), 10);
+    test.is(sent.text(), "pick \"one\"");
+    let call = fixture.api().calls()[1];
+    test.ok(
+        call.starts_with(
+            "sendMessage {\"chat_id\":42,\"text\":\"pick \\\"one\\\"\",\"reply_markup\":{\"inline_keyboard\""
+        )
+    );
+    await fixture.close();
+}
+
+async test "rate limits, Bot API errors and a wrong token are typed failures" {
+    let fixture = await Fixtures().started();
+    let bot = fixture.bot("test-token");
+    let limited = try {
+        await bot.send(chat: TelegramChat(13), text: "x");
+        0;
+    }
+    catch TelegramFailure.rate_limited(seconds) {
+        seconds;
+    };
+    test.is(limited, 3);
+    let missing = try {
+        await bot.send(chat: TelegramChat(404), text: "x");
+        "";
+    }
+    catch TelegramFailure.api(code, description) {
+        code.string() + " " + description;
+    };
+    test.is(missing, "400 Bad Request: chat not found");
+    let wrong = try {
+        await fixture.bot("other-token").me();
+        "ok";
+    }
+    catch TelegramFailure.unauthorized {
+        "unauthorized";
+    };
+    test.is(wrong, "unauthorized");
+    await fixture.close();
+}
+
+async test "long polling moves the offset and gives a repeated update once" {
+    let fixture = await Fixtures().started();
+    let polling = UpdatePolling(bot: fixture.bot("test-token"), timeout: 0);
+    let first = await polling.next();
+    test.is(
+        first.map() -> update {
+            update.id();
+        },
+        [1, 2]
+    );
+    test.is(first[1].message().command_name(), "start");
+    test.ok(first[0].kind() == UpdateKind.message);
+    let second = await polling.next();
+    test.is(
+        second.map() -> update {
+            update.id();
+        },
+        [3]
+    );
+    test.is(polling.offset(), 4);
+    test.is((await polling.next()).size(), 0);
+    let offsets is @string = fixture.api().calls().filter() -> call {
+        call.starts_with("getUpdates");
+    }.map() -> call {
+        ParsedJson(call.slice(11, call.length())).root().int("offset").string();
+    };
+    test.is(offsets, ["0", "3", "4"]);
+    await fixture.close();
+}
+
+async test "documents go as multipart and files come back by path" {
+    let fixture = await Fixtures().started();
+    let bot = fixture.bot("test-token");
+    let sent = await bot.document(
+        chat: TelegramChat(42),
+        name: "report.txt",
+        bytes: Utf8Encoded("REPORT").bytes()
+    );
+    test.is(sent.id(), 11);
+    let file = await bot.file("F");
+    test.is(file.size(), 4);
+    test.is(await bot.download(file), Utf8Encoded("FILE").bytes());
+    await fixture.close();
+}
