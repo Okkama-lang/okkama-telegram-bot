@@ -4,7 +4,7 @@ A typed client of the [Telegram Bot API](https://core.telegram.org/bots/api) for
 inline keyboards and their callbacks, documents and file downloads, updates by long polling or by webhook. Pure
 Okkama over std's HTTP client (0.7.5 or later); no native code.
 
-```okkama
+```typescript
 let bot = TelegramBot(token: Environment().text("TELEGRAM_BOT_TOKEN"));
 let polling = UpdatePolling(bot: bot);
 loop {
